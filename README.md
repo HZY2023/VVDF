@@ -7,7 +7,7 @@
 This repository provides the implementation of our ACM MM 2024 paper:
 
 > **Virtual Visual-Guided Domain-Shadow Fusion via Modal Exchanging**  
-> Zhenyu Hou, Yuxiang Guo  
+> Zhenyu Hou, Junjun Guo  
 > ACM International Conference on Multimedia, 2024
 
 VVDF is a multimodal machine translation framework designed to improve text generation by effectively exploiting visual information. The method introduces a virtual visual-guided domain-shadow fusion strategy and a modal exchanging mechanism to encourage stronger interaction between textual and visual representations.
