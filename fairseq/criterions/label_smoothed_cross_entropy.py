@@ -11,7 +11,8 @@ import torch.distributions as dist
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
-device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+
 def label_smoothed_nll_loss(lprobs, target, epsilon, ignore_index=None, reduce=True):
     if target.dim() == lprobs.dim() - 1:
         target = target.unsqueeze(-1)
@@ -64,15 +65,12 @@ class LabelSmoothedCrossEntropyCriterion(FairseqCriterion):
         # net_output = model(**sample['net_input'])
 
         loss, nll_loss = self.compute_loss(model, net_output[0], sample, reduce=reduce)
-        all_kl_divergence = []
-
-
-        if net_output[1].encoder_out is not None:
-            if net_output[1].src_img_features is not None:
-                for each_layer_img in range(len(net_output[1].src_img_features)):
-                    kl_divergence = self.kl_divergence_loss(net_output[1].hallucination_train.float().cpu(), net_output[1].src_img_features[each_layer_img].float().cpu(), net_output[1].src_img_features[each_layer_img].size(-1), net_output[1].hallucination_train.size(-1))
-                    all_kl_divergence.append(kl_divergence)
-                loss = loss.to(device) + 0.5*kl_divergence +0.5*all_kl_divergence[-2] + 0.1*all_kl_divergence[-3] + 0.05*all_kl_divergence[-4] + 0.01 *all_kl_divergence[-5] + 0.005 *all_kl_divergence[-6]
+        features = net_output[1].src_img_features
+        if features is not None:
+            # Preserve the original weights counting back from the final layer.
+            weights = (0.5, 0.5, 0.1, 0.05, 0.01, 0.005)
+            for weight, visual in zip(weights, reversed(features)):
+                loss = loss + weight * self.kl_divergence_loss(net_output[1].hallucination_train, visual)
         sample_size = sample['target'].size(0) if self.args.sentence_avg else sample['ntokens']
         logging_output = {
             'loss': utils.item(loss.data) if reduce else loss.data,
@@ -94,17 +92,12 @@ class LabelSmoothedCrossEntropyCriterion(FairseqCriterion):
 
 
 
-    def kl_divergence_loss(self, visual_hallucination, src_img_features, dim, dim_2, epsilon=1e-10):
-        fc = nn.Linear(dim, dim_2)
-        src_img_features = fc(src_img_features)
-        visual_hallucination_prob = F.softmax(visual_hallucination, dim=-1) + epsilon
-        src_img_features_prob = F.softmax(src_img_features, dim=-1) + epsilon
-
-        log_visual_hallucination_prob = torch.log(visual_hallucination_prob)
-
-        kl_div = F.kl_div(log_visual_hallucination_prob, src_img_features_prob, reduction='batchmean')
-
-        return kl_div
+    def kl_divergence_loss(self, visual_hallucination, src_img_features):
+        # The encoder has already projected both streams to the same dimension.
+        return F.kl_div(
+            F.log_softmax(visual_hallucination.float(), dim=-1),
+            F.softmax(src_img_features.float(), dim=-1), reduction='batchmean',
+        )
 
 
 
