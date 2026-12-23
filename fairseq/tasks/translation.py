@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from argparse import Namespace
+import filecmp
 import json
 import itertools
 import logging
@@ -70,6 +71,15 @@ def load_langpair_dataset(
                 break
             else:
                 raise FileNotFoundError('Dataset not found: {} ({})'.format(split, data_path))
+        if split_k == 'valid':
+            test_prefix = os.path.join(data_path, 'test' + os.path.basename(prefix)[len(split_k):])
+            if all(
+                os.path.isfile(a) and os.path.isfile(b) and filecmp.cmp(a, b, shallow=False)
+                for lang in (src, tgt) for ext in ('.idx', '.bin')
+                for a, b in [(prefix + lang + ext, test_prefix + lang + ext)]
+            ):
+                raise ValueError('Identical valid and test data in {}. Supply an independent validation split.'.format(data_path))
+
 
         src_dataset = data_utils.load_indexed_dataset(prefix + src, src_dict, dataset_impl)
         if truncate_source:
@@ -85,47 +95,6 @@ def load_langpair_dataset(
             data_utils.load_indexed_dataset(prefix + tgt, tgt_dict, dataset_impl)
         )
 
-        if split == 'train':
-
-            ##########Multi-30k###########
-            # src_img_features = np.load('/data-bin-2/en-de/train.en-de.en.npy')
-            ##############################
-
-            ##########EMMT################
-            src_img_features = np.load('/EMMT/train.npy')
-            ##############################
-
-            #############Fashion-MMT############
-            # src_img_features = np.load("/Fashion-MMT/train.npy")
-            ####################################
-
-        elif split == 'valid':
-            ##########Multi-30k###########
-            # src_img_features = np.load('/data-bin-2/en-de/valid.en-de.en.npy')
-            ##############################
-
-            ##########EMMT################
-            src_img_features = np.load('/EMMT/valid.npy')
-            ##############################
-
-            #############Fashion-MMT############
-            # src_img_features = np.load("/Fashion-MMT/valid.npy")
-            ####################################
-
-        else:
-
-            ##########Multi-30k###########
-            # src_img_features = np.load('/data-bin-2/en-de/test.en-de.en.npy')
-            ##############################
-
-            ##########EMMT################
-            src_img_features = np.load('/EMMT/test.npy')
-            ##############################
-
-            #############Fashion-MMT############
-            # src_img_features = np.load("/Fashion-MMT/test.npy")
-            ####################################
-
     assert len(src_datasets) == len(tgt_datasets)
 
     if len(src_datasets) == 1:
@@ -135,6 +104,21 @@ def load_langpair_dataset(
         sample_ratios[0] = upsample_primary
         src_dataset = ConcatDataset(src_datasets, sample_ratios)
         tgt_dataset = ConcatDataset(tgt_datasets, sample_ratios)
+
+    if src_img_features is None:
+        # Never silently load EMMT images for an unrelated corpus.
+        paths = [os.path.join(data_path, name) for name in (
+            '{}.npy'.format(split), '{}.{}-{}.{}.npy'.format(split, src, tgt, src),
+        )]
+        if os.path.basename(os.path.normpath(data_path)) == 'EMMT':
+            paths.append(os.path.join('/EMMT', split + '.npy'))
+        feature_path = next((path for path in paths if os.path.isfile(path)), None)
+        if feature_path is None:
+            raise FileNotFoundError('Missing image features. Expected one of {}'.format(paths))
+        src_img_features = np.load(feature_path)
+    if len(src_img_features) != len(src_dataset):
+        raise ValueError('Image/text count mismatch for {}: {} images, {} sentences'.format(
+            split, len(src_img_features), len(src_dataset)))
 
     if prepend_bos:
         assert hasattr(src_dict, "bos_index") and hasattr(tgt_dict, "bos_index")
