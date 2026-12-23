@@ -99,7 +99,7 @@ def collate(
 
     if samples[0].get('src_img_features') is not None:
         src_img_features = torch.cat([torch.tensor(x['src_img_features']) for x in samples], dim=0)
-
+        src_img_features = src_img_features.index_select(0, sort_order)
 
         batch = {
             'id': id,
