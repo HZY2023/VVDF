@@ -487,29 +487,21 @@ class TransformerEncoder(FairseqEncoder):
         return torch.where(i > boundary, one_matrix, zero_matrix)
 
     def kl_divergence_loss(self, x_change_before, x_change_after):
-
-        if x_change_before.size(0) != x_change_after.size(0):
-            x_change_after = x_change_before.transpose(0, 1)
-            x_change_before = x_change_before.transpose(0, 1)
-            assert x_change_before.size(0) == x_change_after.size(0)
-
-        probs_x_change_before = F.softmax(x_change_before, dim=-1)
-        probs_x_change_after = F.softmax(x_change_after, dim=-1)
-
-        log_probs_x_change_after = torch.log(probs_x_change_after + 1e-6)
-
-        kl_div = F.kl_div(log_probs_x_change_after, probs_x_change_before, reduction='batchmean')
-
-        kl_div = torch.nan_to_num(kl_div)
-
-        return kl_div
+        if x_change_before.shape != x_change_after.shape:
+            raise ValueError('Expected matching text shapes before and after exchange')
+        return F.kl_div(
+            F.log_softmax(x_change_after.float(), dim=-1),
+            F.softmax(x_change_before.float(), dim=-1), reduction='batchmean',
+        )
 
     def probability_sampling(self, text_probs, visual_probs, num_samples, src_tokens, pad_token_id):
-        text_probs = text_probs.clone()
-        text_probs = 1.0 - text_probs
-        text_probs = text_probs / text_probs.sum(dim=1, keepdim=True)
-        visual_probs[visual_probs < 0.01] = 0
-        visual_probs = visual_probs / visual_probs.sum(dim=1, keepdim=True)
+        text_probs = (1.0 - text_probs).masked_fill(src_tokens.eq(pad_token_id).unsqueeze(-1), 0)
+        visual_probs = visual_probs.masked_fill(visual_probs < 0.01, 0)
+        # multinomial accepts unnormalized weights but requires a nonzero row.
+        text_probs = torch.where(text_probs.sum(1, keepdim=True) > 0, text_probs,
+                                 src_tokens.ne(pad_token_id).unsqueeze(-1).to(text_probs))
+        visual_probs = torch.where(visual_probs.sum(1, keepdim=True) > 0, visual_probs,
+                                   torch.ones_like(visual_probs))
 
         text_probs = text_probs.squeeze(-1)
         sampled_text_indices = torch.multinomial(text_probs, num_samples=num_samples, replacement=True)
@@ -534,22 +526,13 @@ class TransformerEncoder(FairseqEncoder):
         return standardized_features
 
     def exchange_tokens(self, text_features, visual_features, text_indices, visual_indices):
-        batch_size, length, dim = text_features.size()
-
-        text_features_flat = text_features.reshape(batch_size * length, dim)
-        visual_features_flat = visual_features.reshape(batch_size * 49, dim)
-
-        text_indices_flat = text_indices + (torch.arange(batch_size).unsqueeze(1) * length).cuda()
-        visual_indices_flat = visual_indices + (torch.arange(batch_size).unsqueeze(1) * 49).cuda()
-
-        text_indices_flat = text_indices_flat.view(-1)
-        visual_indices_flat = visual_indices_flat.view(-1)
-
-        temp = text_features_flat[text_indices_flat].clone()
-        text_features_flat[text_indices_flat] = visual_features_flat[visual_indices_flat]
-        visual_features_flat[visual_indices_flat] = temp
-
-        return text_features_flat.reshape(batch_size, length, dim), visual_features
+        # Each candidate must start from the same unmodified pair.
+        text, visual = text_features.clone(), visual_features.clone()
+        batch = torch.arange(text.size(0), device=text.device)
+        for ti, vi in zip(text_indices.unbind(1), visual_indices.unbind(1)):
+            text[batch, ti] = visual_features[batch, vi]
+            visual[batch, vi] = text_features[batch, ti]
+        return text, visual
 
     def forward(
             self,
@@ -581,7 +564,7 @@ class TransformerEncoder(FairseqEncoder):
         # x = (weighted_context*x).transpose(0, 1)
         x = x.transpose(0, 1)
         x_hallucination = x
-        batch_len = src_lengths[0].item()
+        batch_len = x.size(0)
 
         encoder_padding_mask_text = src_tokens.eq(self.padding_idx)
         encoder_padding_mask_hallucination = src_tokens.eq(self.padding_idx)
@@ -593,230 +576,47 @@ class TransformerEncoder(FairseqEncoder):
             src_img_features = self.VisualBatchNorm(src_img_features)
         ####################################
 
-        encoder_states_hallucination = []
-
-        for idx, layer_hallucination in enumerate(self.layers_hallucination):
-            dropout_probability = torch.empty(1).uniform_()
-            if not self.training or (dropout_probability > self.encoder_layerdrop):
-                hallucination = layer_hallucination(x_hallucination, encoder_padding_mask_text,
+        hallucination = x_hallucination
+        for layer_hallucination in self.layers_hallucination:
+            if not self.training or torch.empty(1).uniform_() > self.encoder_layerdrop:
+                hallucination = layer_hallucination(hallucination, encoder_padding_mask_text,
                                                     encoder_padding_mask_hallucination)
 
-                encoder_states_hallucination.append(hallucination)
-
-        x_oral_representation = []
-        x_change_representation = []
-
+        mixed = None
         for idx, layer in enumerate(self.layers):
-            # add LayerDrop (see https://arxiv.org/abs/1909.11556 for description)
-            dropout_probability = torch.empty(1).uniform_()
-            if x.size(0) == batch_len:
-                x = x.transpose(0, 1)
-            if not self.training or (dropout_probability > self.encoder_layerdrop):
-                if src_img_features is not None:
-                    ############## progressive modality-mixing module##########
-                    text_vision_bank_before = []
-                    text_vision_bank_before.append((x, src_img_features))
-
-                    if idx == 0:
-
-                        x, src_img_features = layer(x.transpose(0, 1), encoder_padding_mask_text,
-                                                    encoder_padding_mask_hallucination, batch_len,
-                                                    idx,
-                                                    x_change_after=None,
-                                                    src_img_features=src_img_features)
-                        all_src_img_features.append(src_img_features)
-
-                        voting_score = []
-                        feature_change = []
-
-                        gate_text, gate_vision = self.BalancedFeatureSelector(x, src_img_features)
-
-                        for i in range(0, 3):
-
-                            text_idx, vision_idx = self.probability_sampling(gate_text.transpose(0, 1), gate_vision, 2,
-                                                                             src_tokens, 1)
-
-                            ######################modality mixing############################
-                            x_change_after, src_img_features = self.exchange_tokens(x.transpose(0, 1), src_img_features,
-                                                                                    text_idx, vision_idx)
-                            #################################################################
-
-                            ####################voting mechanism ###################
-                            kl_change = self.kl_divergence_loss(x.transpose(0, 1), x_change_after)
-
-                            voting_score.append(kl_change)
-
-                            feature_change.append((x_change_after, src_img_features))
-
-                        voting_score_values = [score.item() for score in voting_score]
-
-                        min_score_index = voting_score_values.index(min(voting_score_values))
-
-                        x_change_after, src_img_features = feature_change[min_score_index]
-                        ###################################################################
-
-
-                        ################cross-modal gating################
-                        x = self.cross_gating(hallucination, x_change_after.transpose(0, 1)) + hallucination
-
-
-                        x_oral_representation.append(x)
-                        x_change_representation.append(x_change_after)
-
-                    else:
-
-                        x, src_img_features, x_change_after = layer(x.transpose(0, 1),
-                                                                    encoder_padding_mask_text,
-                                                                    encoder_padding_mask_hallucination, batch_len,
-                                                                    idx,
-                                                                    x_change_after=x_change_after,
-                                                                    src_img_features=src_img_features)
-
-                        all_src_img_features.append(src_img_features)
-
-                        voting_score = []
-                        feature_change = []
-
-                        x_change_after = x_change_after.transpose(0, 1)
-                        x = x.transpose(0, 1)
-
-                        gate_text, gate_vision = self.BalancedFeatureSelector(x_change_after, src_img_features)
-
-                        for i in range(0, 3):
-
-                            text_idx, vision_idx = self.probability_sampling(gate_text, gate_vision, 2,
-                                                                             src_tokens, 1)
-
-                            ######################modality mixing############################
-                            x_change_after, src_img_features = self.exchange_tokens(x_change_after, src_img_features,
-                                                                                    text_idx, vision_idx)
-                            #################################################################
-
-                            ####################voting mechanism ###################
-                            kl_change = self.kl_divergence_loss(x, x_change_after)
-
-                            voting_score.append(kl_change)
-
-                            feature_change.append((x_change_after, src_img_features))
-                            #######################################################
-
-                        voting_score_values = [score.item() for score in voting_score]
-
-                        min_score_index = voting_score_values.index(min(voting_score_values))
-
-                        x_change_after, src_img_features = feature_change[min_score_index]
-
-                        x_oral_representation.append(x)
-                        x_change_representation.append(x_change_after)
-
-                        x = self.cross_gating(hallucination, x_change_after.transpose(0, 1)) + hallucination
-
-                else:
-
-                    if idx == 0:
-
-                        src_img_features = torch.mean(hallucination, dim=0).repeat(49, 1, 1)
-
-                        x, x_change_after = layer(x.transpose(0, 1),
-                                                  encoder_padding_mask_text,
-                                                  encoder_padding_mask_hallucination, batch_len,
-                                                  idx,
-                                                  x_change_after=None,
-                                                  src_img_features=src_img_features)
-
-                        x = x.transpose(0, 1)
-                        src_img_features = src_img_features.transpose(0, 1)
-
-                        voting_score = []
-                        feature_change = []
-
-                        gate_text, gate_vision = self.BalancedFeatureSelector(x, src_img_features)
-
-                        for i in range(0, 3):
-
-                            text_idx, vision_idx = self.probability_sampling(gate_text, gate_vision, 2,
-                                                                             src_tokens, 1)
-
-                            ######################modality mixing############################
-                            x_change_after, src_img_features = self.exchange_tokens(x, src_img_features,
-                                                                                    text_idx, vision_idx)
-                            #################################################################
-
-                            ####################voting mechanism ###################
-                            kl_change = self.kl_divergence_loss(x, x_change_after)
-
-                            voting_score.append(kl_change)
-
-                            feature_change.append((x_change_after, src_img_features))
-                            #######################################################
-
-                        voting_score_values = [score.item() for score in voting_score]
-
-                        min_score_index = voting_score_values.index(min(voting_score_values))
-
-                        x_change_after, src_img_features = feature_change[min_score_index]
-
-                        x_oral_representation.append(x)
-                        x_change_representation.append(x_change_after)
-
-                        x = self.cross_gating( hallucination.transpose(0,1), x_change_after) + hallucination.transpose(0,1)
-
-                        src_img_features = None
-
-                    else:
-
-
-                        src_img_features = torch.mean(hallucination, dim=0).repeat(49, 1, 1)
-
-                        x, _, x_change_after = layer(x.transpose(0, 1),
-                                                     encoder_padding_mask_text,
-                                                     encoder_padding_mask_hallucination,
-                                                     batch_len,
-                                                     idx,
-                                                     x_change_after=x_change_after)
-
-                        voting_score = []
-                        feature_change = []
-                        x = x.transpose(0, 1)
-                        src_img_features = src_img_features.transpose(0, 1)
-                        x_change_after = x_change_after.transpose(0, 1)
-
-                        gate_text, gate_vision = self.BalancedFeatureSelector(x_change_after, src_img_features)
-
-                        for i in range(0, 3):
-
-                            text_idx, vision_idx = self.probability_sampling(gate_text, gate_vision,
-                                                                             2,
-                                                                             src_tokens, 1)
-
-                            ######################modality mixing############################
-                            x_change_after, src_img_features = self.exchange_tokens(x_change_after,
-                                                                                    src_img_features,
-                                                                                    text_idx, vision_idx)
-                            #################################################################
-
-                            ####################voting mechanism ###################
-                            kl_change = self.kl_divergence_loss(x, x_change_after)
-
-                            voting_score.append(kl_change)
-
-                            feature_change.append((x_change_after, src_img_features))
-                            #######################################################
-
-                        voting_score_values = [score.item() for score in voting_score]
-
-                        min_score_index = voting_score_values.index(min(voting_score_values))
-
-                        x_change_after, src_img_features = feature_change[min_score_index]
-
-                        x_oral_representation.append(x)
-                        x_change_representation.append(x_change_after)
-
-                        x = self.cross_gating(hallucination.transpose(0, 1), x_change_after) + hallucination.transpose(0,1)
-
-                if return_all_hiddens:
-                    assert encoder_states is not None
-                    encoder_states.append(x)
+            if self.training and torch.empty(1).uniform_() <= self.encoder_layerdrop:
+                continue
+
+            # Attention is time-major. Sampling and exchange are batch-major.
+            result = layer(
+                x, encoder_padding_mask_text, encoder_padding_mask_hallucination, batch_len, idx,
+                src_img_features=src_img_features.transpose(0, 1) if src_img_features is not None else None,
+                x_change_after=mixed,
+            )
+            x = result[0]
+            text = (result[2] if mixed is not None else x).transpose(0, 1)
+            if src_img_features is not None:
+                vision = result[1].transpose(0, 1)
+                all_src_img_features.append(vision)
+            else:
+                vision = hallucination.mean(0).unsqueeze(1).expand(-1, 49, -1)
+
+            gate_text, gate_vision = self.BalancedFeatureSelector(text, vision)
+            candidates = []
+            for _ in range(3):
+                ti, vi = self.probability_sampling(gate_text, gate_vision, 2, src_tokens, self.padding_idx)
+                candidate = self.exchange_tokens(text, vision, ti, vi)
+                with torch.no_grad():
+                    score = self.kl_divergence_loss(x.transpose(0, 1), candidate[0])
+                candidates.append((score.item(), candidate))
+
+            best_text, best_vision = min(candidates, key=lambda item: item[0])[1]
+            if src_img_features is not None:
+                src_img_features = best_vision
+            mixed = best_text.transpose(0, 1)
+            x = self.cross_gating(hallucination, mixed) + hallucination
+            if return_all_hiddens:
+                encoder_states.append(x)
 
         if src_img_features is not None:
             hallucination_train = torch.mean((hallucination), dim=0, keepdim=True).repeat(49, 1, 1)
@@ -824,7 +624,7 @@ class TransformerEncoder(FairseqEncoder):
             hallucination_test = hallucination
 
         else:
-            hallucination_test = x_change_after
+            hallucination_test = (mixed if mixed is not None else hallucination).transpose(0, 1)
 
         if self.layer_norm is not None:
             x = self.layer_norm(x)
